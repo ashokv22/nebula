@@ -71,6 +71,13 @@ use an LLM. It uses the existing Logback parser and request-marker parser also
 used by LENS. It does not infer application health from the absence of errors.
 
 ```bash
+curl -sS 'http://127.0.0.1:8000/blast-radius/api-failures?env=dev&window=15m&sortBy=failures&limit=50' | jq .
+curl -sS 'http://127.0.0.1:8000/blast-radius/api-failures/API_ID?env=dev&window=15m' \
+  -H 'X-Request-Investigation-Token: YOUR_TOKEN' | jq .
+curl -sS 'http://127.0.0.1:8000/blast-radius/api-failures/API_ID/logs?env=dev&window=15m&offset=0&limit=50' \
+  -H 'X-Request-Investigation-Token: YOUR_TOKEN' | jq .
+curl -sS 'http://127.0.0.1:8000/blast-radius/api-failures/API_ID/users?env=dev&window=15m&offset=0&limit=50' \
+  -H 'X-Request-Investigation-Token: YOUR_TOKEN' | jq .
 curl -sS 'http://127.0.0.1:8000/blast-radius/overview?env=uat&window=15m' | jq .
 curl -sS 'http://127.0.0.1:8000/blast-radius/incidents/BR_ID?env=uat&window=15m' | jq .
 curl -sS 'http://127.0.0.1:8000/blast-radius/incidents/BR_ID/logs?env=uat&window=15m&offset=0&limit=50' | jq .
@@ -81,6 +88,10 @@ API paths:
 
 | Method | Path | Query parameters |
 | --- | --- | --- |
+| GET | `/blast-radius/api-failures` | `env`, `window`, `status` (optional), `method` (optional), `condition` (optional), `sortBy=failures\|rate\|recent\|trend`, `offset` (default 0), `limit` (default 50, max 200) |
+| GET | `/blast-radius/api-failures/{api_id}` | `env`, `window` |
+| GET | `/blast-radius/api-failures/{api_id}/logs` | `env`, `window`, `fingerprint` (optional), `status` (optional), `nodeId` (optional), `offset` (default 0), `limit` (default 100, max 200) |
+| GET | `/blast-radius/api-failures/{api_id}/users` | `env`, `window`, `offset` (default 0), `limit` (default 100, max 200) |
 | GET | `/blast-radius/overview` | `env=dev\|uat\|prod` (default `uat`), `window=15m\|30m\|1h\|6h\|24h` (default `1h`) |
 | GET | `/blast-radius/incidents/{incident_id}` | `env`, `window` |
 | GET | `/blast-radius/incidents/{incident_id}/logs` | `env`, `window`, `nodeId` (optional), `fingerprint` (optional), `endpoint` (optional), `offset` (default 0), `limit` (default 100, max 200) |
@@ -92,6 +103,20 @@ the selected size. Trends are failure-volume comparisons, not failure rates:
 the observed request markers do not provide a reliable denominator for every
 environment.
 
+The API failure watchlist is a separate HTTP-only query path: it filters failed
+`REQ END` markers and groups deduplicated requests by normalized endpoint and
+method. Application `ERROR` lines are not counted as HTTP failures. Its
+successful-request query is limited to endpoints present in the failure
+results. A rate is returned only when both populations have complete request
+IDs, the queries are uncapped, and both windows have log coverage. Otherwise
+`totalRequests` and `failureRate` are `null`. Zero-baseline trends are
+`UNKNOWN`; partial responses expose lower-bound group values but null summary
+and pagination totals. The watchlist uses the shared query cap and TTL
+configuration, with cached analyses keyed by environment and window.
+HTTP 5xx failures trigger `DEGRADED` at the configurable
+`BLAST_RADIUS_API_DEGRADED_5XX_FAILURES` threshold (default 1); isolated 4xx
+authentication failures do not trigger degradation by themselves.
+
 The overview response contains `environment`, `window`, `generatedAt`,
 `dataStatus`, `operationalStatus`, `briefing`, `metrics`, `incidents`, and
 `warnings`. `dataStatus` is `AVAILABLE`, `NO_DATA`, `PARTIAL`, or `UNAVAILABLE`.
@@ -102,6 +127,21 @@ provide sufficient independent health/coverage evidence to assert
 `OPERATIONAL`. A Loki failure returns
 `UNAVAILABLE`; no returned logs returns `NO_DATA`; a capped query, missing
 window coverage, or unparsed lines returns `PARTIAL`.
+
+API detail reuses the watchlist analysis and fetches additional log context only
+for failed request IDs, in batches of at most 100 IDs and 10 batches, under the
+same 5,000-entry evidence cap. Its fingerprints are application `ERROR` or
+exception evidence and are not counted as failed HTTP requests. Related APIs
+are reported only when correlated evidence explicitly shares an upstream
+dependency, error fingerprint, request ID, correlation/trace ID, or integration; shared
+request IDs and correlation/trace IDs are hashed separately. Shared evidence
+is not a causal claim. Graph nodes and edges are capped, with omitted counts
+reported. Detail, log, and affected-user routes use the existing
+`X-Request-Investigation-Token` check when configured. Log messages are
+redacted and normalized, and affected-user IDs are one-way pseudonyms.
+`PARTIAL` detail responses mark affected completeness fields and unknown
+metrics explicitly rather than treating missing evidence as zero. A missing
+API in a partial watchlist is not returned as a definitive 404.
 
 An incident detail response contains the summary, classification and evidence,
 fingerprints, endpoint impact, recovery evidence, graph, timeline, correlation
