@@ -63,3 +63,109 @@ Lead submission endpoints query Loki for
 the requested lead ID. The submissions list defaults to a seven-day lookback
 (maximum 30 days) and returns metadata only; use the individual submission
 endpoint for a payload preview or `download=true` to save the exact JSON.
+
+## Blast Radius
+
+Blast Radius provides deterministic incident summaries from Loki; it does not
+use an LLM. It uses the existing Logback parser and request-marker parser also
+used by LENS. It does not infer application health from the absence of errors.
+
+```bash
+curl -sS 'http://127.0.0.1:8000/blast-radius/overview?env=uat&window=15m' | jq .
+curl -sS 'http://127.0.0.1:8000/blast-radius/incidents/BR_ID?env=uat&window=15m' | jq .
+curl -sS 'http://127.0.0.1:8000/blast-radius/incidents/BR_ID/logs?env=uat&window=15m&offset=0&limit=50' | jq .
+curl -sS 'http://127.0.0.1:8000/blast-radius/incidents/BR_ID/users?env=uat&window=15m&offset=0&limit=50' | jq .
+```
+
+API paths:
+
+| Method | Path | Query parameters |
+| --- | --- | --- |
+| GET | `/blast-radius/overview` | `env=dev\|uat\|prod` (default `uat`), `window=15m\|30m\|1h\|6h\|24h` (default `1h`) |
+| GET | `/blast-radius/incidents/{incident_id}` | `env`, `window` |
+| GET | `/blast-radius/incidents/{incident_id}/logs` | `env`, `window`, `nodeId` (optional), `fingerprint` (optional), `endpoint` (optional), `offset` (default 0), `limit` (default 100, max 200) |
+| GET | `/blast-radius/incidents/{incident_id}/users` | `env`, `window`, `offset` (default 0), `limit` (default 100, max 200) |
+
+`env=dev` selects `{env="dev",app="backend"}`; UAT and PROD use the
+existing environment selectors. The overview compares two adjacent windows of
+the selected size. Trends are failure-volume comparisons, not failure rates:
+the observed request markers do not provide a reliable denominator for every
+environment.
+
+The overview response contains `environment`, `window`, `generatedAt`,
+`dataStatus`, `operationalStatus`, `briefing`, `metrics`, `incidents`, and
+`warnings`. `dataStatus` is `AVAILABLE`, `NO_DATA`, `PARTIAL`, or `UNAVAILABLE`.
+Unavailable metrics are `null`; values in `PARTIAL` responses are lower bounds
+and may not represent a complete zero. `operationalStatus` is `DEGRADED` when
+current failure evidence is present and otherwise `UNKNOWN`: the logs do not
+provide sufficient independent health/coverage evidence to assert
+`OPERATIONAL`. A Loki failure returns
+`UNAVAILABLE`; no returned logs returns `NO_DATA`; a capped query, missing
+window coverage, or unparsed lines returns `PARTIAL`.
+
+An incident detail response contains the summary, classification and evidence,
+fingerprints, endpoint impact, recovery evidence, graph, timeline, correlation
+evidence, recommended actions, and warnings. Graph edge endpoints reference
+nodes in the same response. Relationship confidence is `CONFIRMED` only for
+directly observed co-occurrence; shared upstream/integration evidence between
+incidents is `SUSPECTED`. Log responses contain sanitized entries and pagination
+metadata. User responses contain counts and one-way pseudonymous user IDs,
+never usernames; set `BLAST_RADIUS_USER_HASH_KEY` to keep those IDs stable
+across process restarts and replicas.
+Each affected-user result includes request IDs for the existing LENS request
+timeline (`/requests/{request_id}?env=...`). A direct `/users/{username}/activity`
+link is not returned because the username is intentionally not exposed.
+
+Failure queries use LogQL line filters for `ERROR`, exception declarations,
+and failed `REQ END` statuses. The engine then fetches context only for request
+IDs from those failure lines, in batches of at most 100 IDs (10 batches), and
+looks for `REQ END` lines with 1xx-3xx statuses only on endpoints implicated
+by failures.
+Two one-entry probes check whether each comparison window has any logs. INFO
+logs are not retrieved as an initial broad result set. A 5,000-entry global
+evidence cap is retained; hitting the cap is reported as partial rather than
+silently treated as complete. Exact incident logs can be requested with
+pagination.
+
+At 362,000 HTTP requests/day, a 24-hour selection compares up to 48 hours
+(about 724,000 requests before counting additional per-request log lines).
+The filters reduce returned data, but Loki still needs to scan matching streams;
+the largest windows and a high failure volume can therefore be expensive. In
+the usual low-failure case the work is one filtered failure query plus two
+one-entry coverage probes, with additional bounded context and success queries
+when evidence warrants them. Production query cost should be measured against
+actual log-line volume and Loki retention/index configuration.
+
+LENS parsing is reused for Logback MDC request IDs/usernames, `REQ START` and
+`REQ END` endpoint/status fields, exception declarations, and username
+normalization. A request ID is counted once even when several failure/context
+lines are present. Without a request ID, separate failure lines remain separate.
+An ERROR log and an HTTP failure are kept distinct: final HTTP status and
+`failureStatus` are separate fields. Fingerprints normalize dynamic path and
+message identifiers and do not depend on status codes, keeping incident IDs
+stable as statuses change across overlapping windows. Severity is based on
+current impact; lifecycle is based on current/previous failures and matching
+success evidence; trend is based on failure-volume comparison.
+
+Recovery is not inferred solely from declining failures. `RESOLVED` requires
+successful requests on every known affected endpoint after the latest failure
+and expiration of `BLAST_RADIUS_RECOVERY_QUIET_SECONDS` (default 300). Missing
+or insufficient evidence remains `UNKNOWN` or `RECOVERING`. Generic `Client`
+class names alone do not establish vendor attribution; explicit Feign or
+integration/upstream markers are required.
+
+Detailed incident, log, and user routes use the existing
+`X-Request-Investigation-Token` check when `REQUEST_INVESTIGATION_TOKEN` is
+configured. The overview remains aggregate-only. Log messages pass through
+the existing sensitive-value redaction helpers; arbitrary free-form text cannot
+be guaranteed free of every possible personal identifier.
+
+Threshold settings can be overridden with `BLAST_RADIUS_HIGH_FAILURES` (10),
+`BLAST_RADIUS_CRITICAL_FAILURES` (50), `BLAST_RADIUS_HIGH_USERS` (10), and
+`BLAST_RADIUS_CRITICAL_USERS` (50). These initial values are configurable, not
+calibrated production SLOs. `BLAST_RADIUS_QUERY_LIMIT` defaults to 5000 and is
+clamped to that maximum; `BLAST_RADIUS_CACHE_TTL_SECONDS` defaults to 60.
+Identical concurrent analyses share one cached analysis.
+
+Complete fixture-based response examples are available in
+[blast-radius-api-examples.md](./docs/blast-radius-api-examples.md).
