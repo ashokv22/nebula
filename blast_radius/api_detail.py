@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import hmac
 import math
 import re
 import time
@@ -18,6 +19,7 @@ from blast_radius.api_failures import (
 from core.config import (
     BLAST_RADIUS_CACHE_TTL_SECONDS,
     BLAST_RADIUS_QUERY_LIMIT,
+    BLAST_RADIUS_USER_HASH_KEY,
     selector_for_blast_radius_environment,
 )
 from core.security import redact_analysis_text
@@ -85,10 +87,22 @@ async def _load_correlation_context(analysis: dict) -> dict:
             f"Request correlation was capped at {MAX_CORRELATED_REQUEST_IDS} IDs."
         )
 
-    entries = []
-    if request_ids:
-        batches = service._batches(request_ids, service.REQUEST_ID_BATCH_SIZE)
-        query_count = min(len(batches), service.MAX_REQUEST_ID_BATCHES)
+    entries = list(analysis.get("requestContextEntries", []))
+    preloaded_request_ids = {
+        entry.get("request_id") for entry in entries if entry.get("request_id")
+    }
+    request_ids_to_fetch = [
+        request_id for request_id in request_ids
+        if request_id not in preloaded_request_ids
+    ]
+    if request_ids_to_fetch:
+        batches = service._batches(request_ids_to_fetch, service.REQUEST_ID_BATCH_SIZE)
+        remaining = max(0, BLAST_RADIUS_QUERY_LIMIT - len(entries))
+        query_count = min(
+            len(batches),
+            service.MAX_REQUEST_ID_BATCHES,
+            remaining,
+        )
         if query_count < len(batches):
             warnings.append("Request correlation query batches were capped.")
         batches = batches[:query_count]
@@ -96,7 +110,11 @@ async def _load_correlation_context(analysis: dict) -> dict:
         start = analysis["previousStart"]
         end = analysis["generatedAt"]
         entry_limit = BLAST_RADIUS_QUERY_LIMIT
-        remaining = entry_limit
+        remaining = max(0, entry_limit - len(entries))
+        if not remaining:
+            warnings.append(
+                "No remaining evidence budget was available for request-context lookup."
+            )
 
         for index, batch in enumerate(batches):
             batches_left = len(batches) - index
@@ -265,7 +283,6 @@ def _fingerprint_facts(
         endpoint = record["endpoint"]
         integration = service._integration_for(entries)
         upstream = service._upstream_for(entries)
-        service_name = service._service_name_for(entries)
         for entry in entries:
             if entry.get("level") != "ERROR" and not entry.get("exception"):
                 continue
@@ -281,7 +298,6 @@ def _fingerprint_facts(
                 upstream,
                 request_id,
                 endpoint,
-                service_name,
             )
             fingerprint_by_entry[service._entry_key(entry)].add(fingerprint)
             fact = facts[api_id].setdefault(
@@ -315,9 +331,11 @@ def _fingerprint_facts(
                 fact["userIds"].add(record["userId"])
             else:
                 fact["missingUser"] = True
-            fact["timestamps"].append(entry["timestamp"])
+            fact["timestamps"].append(
+                service._parse_timestamp(entry["timestamp"]).isoformat()
+            )
             explicit_upstream = {
-                service._camel_label(match.group(1))
+                service._camel_label(service._safe_message(match.group(1)))
                 for match in UPSTREAM_FIELD.finditer(entry.get("message") or "")
             }
             fact["upstreamDependencies"].update(explicit_upstream)
@@ -337,7 +355,7 @@ def _dependency_facts(
             if integration:
                 integrations[api_id].add(integration)
             dependencies[api_id].update(
-                service._camel_label(match.group(1))
+                service._camel_label(service._safe_message(match.group(1)))
                 for match in UPSTREAM_FIELD.finditer(entry.get("message") or "")
             )
     return integrations, dependencies
@@ -359,11 +377,21 @@ def _correlation_facts(
 
 
 def _safe_correlation_id(value: str) -> str:
-    return "CORR-" + hashlib.sha256(value.casefold().encode("utf-8")).hexdigest()[:12].upper()
+    digest = hmac.new(
+        BLAST_RADIUS_USER_HASH_KEY.encode("utf-8"),
+        f"correlation:{value.casefold()}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return "CORR-" + digest[:12].upper()
 
 
 def _safe_request_id(value: str) -> str:
-    return "REQ-" + hashlib.sha256(value.casefold().encode("utf-8")).hexdigest()[:12].upper()
+    digest = hmac.new(
+        BLAST_RADIUS_USER_HASH_KEY.encode("utf-8"),
+        f"request:{value.casefold()}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return "REQ-" + digest[:12].upper()
 
 
 def _observed_request_apis(
@@ -537,8 +565,16 @@ def _fingerprint_responses(
                 "occurrenceCount": len(fact["occurrenceEntries"]),
                 "failedRequests": len(fact["requestIds"]),
                 "affectedUsers": (
-                    None if fact["missingUser"] else len(fact["userIds"])
+                    len(fact["userIds"])
+                    if bundle["context"]["dataStatus"] == "AVAILABLE"
+                    and not fact["missingUser"] else None
                 ),
+                "observedAffectedUsers": len(fact["userIds"]),
+                "affectedUsersComplete": (
+                    bundle["context"]["dataStatus"] == "AVAILABLE"
+                    and not fact["missingUser"]
+                ),
+                "evidenceComplete": bundle["context"]["dataStatus"] == "AVAILABLE",
                 "firstObserved": timestamps[0],
                 "lastObserved": timestamps[-1],
                 "upstreamDependencies": sorted(fact["upstreamDependencies"]),
@@ -690,6 +726,9 @@ def _impact(bundle: dict, related: list[dict]) -> dict:
         len({record["userId"] for record in records})
         if is_complete and users_complete else None
     )
+    observed_user_count = len({
+        record["userId"] for record in records if record.get("userId")
+    })
     fingerprint_count = len({
         fingerprint
         for api_id in api_ids
@@ -705,11 +744,15 @@ def _impact(bundle: dict, related: list[dict]) -> dict:
         "affectedApis": confirmed_apis if is_complete else None,
         "uniqueFailedRequests": unique_request_count,
         "uniqueAffectedUsers": unique_user_count,
+        "observedAffectedUsers": observed_user_count,
+        "affectedUsersComplete": is_complete and users_complete,
     }
     suspected_impact = {
         "affectedApis": 0 if is_complete else None,
         "uniqueFailedRequests": 0 if is_complete else None,
         "uniqueAffectedUsers": 0 if is_complete else None,
+        "observedAffectedUsers": 0 if is_complete else None,
+        "affectedUsersComplete": is_complete,
     }
     return {
         "directlyAffectedApiCount": 1,
@@ -719,6 +762,8 @@ def _impact(bundle: dict, related: list[dict]) -> dict:
         "suspectedRelatedApiCount": 0 if is_complete else None,
         "uniqueFailedRequests": unique_request_count,
         "uniqueAffectedUsers": unique_user_count,
+        "observedAffectedUsers": observed_user_count,
+        "affectedUsersComplete": is_complete and users_complete,
         "distinctErrorFingerprints": fingerprint_count,
         "identifiedUpstreamDependencies": dependencies,
         "confirmedImpact": confirmed_impact,
@@ -831,13 +876,20 @@ def _build_graph(bundle: dict, status_distribution: list[dict], fingerprints: li
         add_node({
             "id": node_id,
             "type": "ERROR_SIGNATURE",
-            "label": fingerprint["normalizedMessage"][:120] or node_id,
+            "label": (
+                fingerprint["exceptionTypes"][0].rsplit(".", 1)[-1][:80]
+                if fingerprint["exceptionTypes"]
+                else fingerprint["errorCategory"]
+            ),
             "failedRequests": fingerprint["failedRequests"],
             "affectedUsers": fingerprint["affectedUsers"],
             "metadata": {
                 "fingerprintId": node_id,
                 "occurrenceCount": fingerprint["occurrenceCount"],
                 "statusCodes": fingerprint["statusCodes"],
+                "normalizedMessage": fingerprint["normalizedMessage"],
+                "exceptionTypes": fingerprint["exceptionTypes"],
+                "errorCategory": fingerprint["errorCategory"],
             },
         })
         add_edge(
@@ -882,20 +934,27 @@ def _build_graph(bundle: dict, status_distribution: list[dict], fingerprints: li
             [{"type": "INTEGRATION", "value": integration}],
         )
 
-    if api["affectedUsers"] is not None:
+    if api["observedAffectedUsers"] > 0:
         users_node_id = _stable_node_id("USER-GROUP", root_id)
         add_node({
             "id": users_node_id,
             "type": "USER_GROUP",
             "label": "Affected users",
             "affectedUsers": api["affectedUsers"],
-            "metadata": {"apiId": root_id},
+            "metadata": {
+                "apiId": root_id,
+                "observedAffectedUsers": api["observedAffectedUsers"],
+                "affectedUsersComplete": api["affectedUsersComplete"],
+            },
         })
         add_edge(
             root_id,
             users_node_id,
             "OBSERVED_AFFECTED_USERS",
-            [{"type": "AFFECTED_USERS", "value": str(api["affectedUsers"])}],
+            [{
+                "type": "AFFECTED_USERS",
+                "value": str(api["observedAffectedUsers"]),
+            }],
         )
 
     for item in related:
@@ -1046,9 +1105,12 @@ def _log_entry_for_request(
         redact_analysis_text(message), entry.get("request_id")
     )[:MAX_LOG_MESSAGE_CHARS]
     return {
-        "timestamp": entry.get("timestamp"),
+        "timestamp": service._parse_timestamp(entry["timestamp"]).isoformat(),
         "level": entry.get("level"),
-        "requestId": entry.get("request_id"),
+        "requestId": (
+            _safe_request_id(entry["request_id"])
+            if entry.get("request_id") else None
+        ),
         "method": record.get("method") or (fields or {}).get("method"),
         "endpoint": record.get("endpoint") or service.normalize_endpoint(
             (fields or {}).get("uri")
@@ -1079,7 +1141,7 @@ def _entry_matches_node(
         )
     if node_type == "UPSTREAM_DEPENDENCY":
         values = {
-            service._camel_label(match.group(1))
+            service._camel_label(service._safe_message(match.group(1)))
             for match in UPSTREAM_FIELD.finditer(entry.get("message") or "")
         }
         return metadata.get("dependency") in values
@@ -1206,7 +1268,7 @@ async def api_failure_users(
             "firstFailure": records[0]["timestamp"],
             "lastFailure": records[-1]["timestamp"],
             "requestIds": sorted({
-                record["requestId"]
+                _safe_request_id(record["requestId"])
                 for record in records
                 if record.get("requestId")
             }),

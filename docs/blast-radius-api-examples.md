@@ -68,6 +68,8 @@ sanitized:
     "totalApis": 1,
     "failedRequests": 2,
     "affectedUsers": 1,
+    "observedAffectedUsers": 1,
+    "affectedUsersComplete": true,
     "criticalApis": 0,
     "degradedApis": 1,
     "improvingApis": 0
@@ -91,6 +93,9 @@ sanitized:
       "failureRate": null,
       "failureRateAvailable": false,
       "affectedUsers": 1,
+      "observedAffectedUsers": 1,
+      "affectedUsersComplete": true,
+      "conditionEvidenceComplete": true,
       "uniqueRequestIds": 2,
       "statusDistribution": {
         "502": 2
@@ -134,14 +139,38 @@ the default 5xx degradation threshold is configurable with
 Failure rates are null unless both the failed and successful request samples
 have complete request IDs and the queries and both window-coverage probes are
 complete. Missing request IDs also make unique-request counts and/or user
-counts unavailable. Partial responses carry lower-bound API group data, but
+counts unavailable. `observedAffectedUsers` is the identified lower bound;
+`affectedUsers` remains null unless the unique-user total is complete.
+`observedDurationSeconds` is the span between current-window failures (zero
+for one observed failure), not the actual incident duration. Partial responses carry lower-bound API group data, but
 mark summary totals and pagination totals inexact/null. `NO_DATA` is not a
 healthy status.
+
+API condition and trend are independent. Existing absolute critical failure
+and affected-user thresholds remain, and the configured 5xx threshold can
+degrade an API. A 4xx status or percentage by itself does not. When at least
+five current-window 4xx requests are observed, the backend reuses the bounded
+request-context query to classify correlated errors. Recognized authentication
+and common input-validation errors are treated as expected; other application
+or integration errors count as abnormal only when at least five unique
+abnormal requests are present in a reliable sample of at least 20 requests and
+make up at least 20% of that sample. Unclassified errors remain `UNKNOWN`
+unless the abnormal evidence independently meets that threshold. Incomplete
+context yields `UNKNOWN` and
+`conditionEvidenceComplete: false`, not a normal/degraded guess.
+The defaults are configurable with `BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURES`,
+`BLAST_RADIUS_API_ABNORMAL_4XX_MIN_SAMPLE_REQUESTS`, and
+`BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURE_RATE`.
 
 
 
 
 ## API failure detail and evidence examples
+
+`impact.confirmedImpact.affectedApis` includes the selected API itself.
+`confirmedRelatedApiCount` is related-only; the two counts are intentionally
+separate. Request and correlation IDs in API failure evidence are opaque
+keyed pseudonyms, not raw Loki values.
 
 These six complete responses are generated from sanitized test fixtures. The API ID and pseudonymous user IDs are illustrative; no live or production telemetry is represented. Each request uses `env=dev&window=15m`. Detail, logs, and users require the configured request-investigation token.
 
@@ -164,6 +193,9 @@ These six complete responses are generated from sanitized test fixtures. The API
     "failureRate": 66.67,
     "failureRateAvailable": true,
     "affectedUsers": 2,
+    "observedAffectedUsers": 2,
+    "affectedUsersComplete": true,
+    "conditionEvidenceComplete": true,
     "uniqueRequestIds": 2,
     "statusDistribution": {
       "500": 1,
@@ -234,6 +266,9 @@ These six complete responses are generated from sanitized test fixtures. The API
       "occurrenceCount": 3,
       "failedRequests": 2,
       "affectedUsers": 2,
+      "observedAffectedUsers": 2,
+      "affectedUsersComplete": true,
+      "evidenceComplete": true,
       "firstObserved": "2026-12-28T12:12:00+00:00",
       "lastObserved": "2026-12-28T12:13:00+00:00",
       "upstreamDependencies": [
@@ -253,6 +288,9 @@ These six complete responses are generated from sanitized test fixtures. The API
       "occurrenceCount": 1,
       "failedRequests": 1,
       "affectedUsers": 1,
+      "observedAffectedUsers": 1,
+      "affectedUsersComplete": true,
+      "evidenceComplete": true,
       "firstObserved": "2026-12-28T12:12:20+00:00",
       "lastObserved": "2026-12-28T12:12:20+00:00",
       "upstreamDependencies": []
@@ -500,6 +538,8 @@ These six complete responses are generated from sanitized test fixtures. The API
     "suspectedRelatedApiCount": 0,
     "uniqueFailedRequests": 4,
     "uniqueAffectedUsers": 2,
+    "observedAffectedUsers": 2,
+    "affectedUsersComplete": true,
     "distinctErrorFingerprints": 2,
     "identifiedUpstreamDependencies": [
       "esign"
@@ -507,12 +547,16 @@ These six complete responses are generated from sanitized test fixtures. The API
     "confirmedImpact": {
       "affectedApis": 3,
       "uniqueFailedRequests": 4,
-      "uniqueAffectedUsers": 2
+      "uniqueAffectedUsers": 2,
+      "observedAffectedUsers": 2,
+      "affectedUsersComplete": true
     },
     "suspectedImpact": {
       "affectedApis": 0,
       "uniqueFailedRequests": 0,
-      "uniqueAffectedUsers": 0
+      "uniqueAffectedUsers": 0,
+      "observedAffectedUsers": 0,
+      "affectedUsersComplete": true
     },
     "isComplete": true
   },
@@ -536,7 +580,7 @@ These six complete responses are generated from sanitized test fixtures. The API
       {
         "id": "FP-BC1F77C6178879E3",
         "type": "ERROR_SIGNATURE",
-        "label": "com.example.validationexception: validation rejected",
+        "label": "ValidationException",
         "condition": null,
         "trend": null,
         "failedRequests": 1,
@@ -544,6 +588,11 @@ These six complete responses are generated from sanitized test fixtures. The API
         "metadata": {
           "fingerprintId": "FP-BC1F77C6178879E3",
           "occurrenceCount": 1,
+          "normalizedMessage": "com.example.validationexception: validation rejected",
+          "exceptionTypes": [
+            "com.example.ValidationException"
+          ],
+          "errorCategory": "VENDOR",
           "statusCodes": [
             500
           ]
@@ -552,7 +601,7 @@ These six complete responses are generated from sanitized test fixtures. The API
       {
         "id": "FP-F0B03FB30BC2CB35",
         "type": "ERROR_SIGNATURE",
-        "label": "com.example.timeoutexception: upstream=esign requestid=<request> timed out token=[redacted]",
+        "label": "TimeoutException",
         "condition": null,
         "trend": null,
         "failedRequests": 2,
@@ -560,6 +609,11 @@ These six complete responses are generated from sanitized test fixtures. The API
         "metadata": {
           "fingerprintId": "FP-F0B03FB30BC2CB35",
           "occurrenceCount": 3,
+          "normalizedMessage": "com.example.timeoutexception: upstream=esign requestid=<request> timed out token=[redacted]",
+          "exceptionTypes": [
+            "com.example.TimeoutException"
+          ],
+          "errorCategory": "NETWORK",
           "statusCodes": [
             500,
             504

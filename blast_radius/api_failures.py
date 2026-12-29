@@ -6,23 +6,31 @@ import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
+from blast_radius import service
 from fastapi import HTTPException
 
 from blast_radius.service import (
+    MAX_REQUEST_ID_BATCHES,
+    REQUEST_ID_BATCH_SIZE,
     WINDOW_SECONDS,
+    _batches,
     _endpoint_query_pattern,
     _entry_key,
+    _merge_entries,
     _query_window,
     _parse_timestamp,
+    _request_context_query,
     _safe_user_id,
     normalize_endpoint,
 )
 from core.config import (
+    BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURES,
+    BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURE_RATE,
+    BLAST_RADIUS_API_ABNORMAL_4XX_MIN_SAMPLE_REQUESTS,
     BLAST_RADIUS_API_DEGRADED_5XX_FAILURES,
     BLAST_RADIUS_CACHE_TTL_SECONDS,
     BLAST_RADIUS_CRITICAL_FAILURES,
     BLAST_RADIUS_CRITICAL_USERS,
-    BLAST_RADIUS_HIGH_FAILURES,
     BLAST_RADIUS_HIGH_USERS,
     BLAST_RADIUS_QUERY_LIMIT,
     selector_for_blast_radius_environment,
@@ -31,6 +39,12 @@ from lens.parser import parse_request_fields
 
 _watchlist_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 _watchlist_locks: dict[tuple[str, str], asyncio.Lock] = {}
+MAX_CONDITION_REQUEST_IDS = REQUEST_ID_BATCH_SIZE * MAX_REQUEST_ID_BATCHES
+EXPECTED_CLIENT_VALIDATION = re.compile(
+    r"(?i)(?:MethodArgumentNotValid|ConstraintViolation|BindException|"
+    r"HttpMessageNotReadable|MissingServletRequestParameter|TypeMismatch|"
+    r"ConversionFailed|InvalidFormat|NoHandlerFound|NoResourceFound)"
+)
 
 
 def _failure_marker_query(selector: str) -> str:
@@ -146,6 +160,10 @@ def _condition(
     previous: list[dict],
     successes_current: list[dict],
     affected_users: int | None,
+    observed_users: int,
+    total_requests: int | None,
+    api_id: str,
+    condition_evidence: dict[str, dict],
     data_status: str,
 ) -> str:
     if data_status != "AVAILABLE":
@@ -154,18 +172,33 @@ def _condition(
         return "RESOLVED" if previous and successes_current else "UNKNOWN"
     if len(current) >= BLAST_RADIUS_CRITICAL_FAILURES:
         return "CRITICAL"
-    if affected_users is not None and affected_users >= BLAST_RADIUS_CRITICAL_USERS:
+    if observed_users >= BLAST_RADIUS_CRITICAL_USERS:
         return "CRITICAL"
     server_errors = sum(record["status"] >= 500 for record in current)
-    if (
-        server_errors >= BLAST_RADIUS_API_DEGRADED_5XX_FAILURES
-        or len(current) >= BLAST_RADIUS_HIGH_FAILURES
-    ):
+    if server_errors >= BLAST_RADIUS_API_DEGRADED_5XX_FAILURES:
         return "DEGRADED"
+    if observed_users >= BLAST_RADIUS_HIGH_USERS:
+        return "DEGRADED"
+    client_errors = [record for record in current if 400 <= record["status"] < 500]
+    if len(client_errors) >= BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURES:
+        evidence = condition_evidence.get(api_id)
+        if not evidence or not evidence.get("coverageComplete"):
+            return "UNKNOWN"
+        abnormal_ids = evidence["abnormalRequestIds"]
+        if (
+            len(abnormal_ids) >= BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURES
+            and total_requests is not None
+            and total_requests >= BLAST_RADIUS_API_ABNORMAL_4XX_MIN_SAMPLE_REQUESTS
+            and len(abnormal_ids) / total_requests
+            >= BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURE_RATE
+        ):
+            return "DEGRADED"
+        if abnormal_ids:
+            return "UNKNOWN"
+        if not evidence.get("complete"):
+            return "UNKNOWN"
     if affected_users is None:
         return "UNKNOWN"
-    if affected_users >= BLAST_RADIUS_HIGH_USERS:
-        return "DEGRADED"
     return "NORMAL"
 
 
@@ -187,6 +220,203 @@ def _dedupe_reliable(records: list[dict]) -> bool:
     return all(record["requestId"] for record in records)
 
 
+def _client_error_candidates(
+    failures: list[dict],
+    current_start: datetime,
+    generated_at: datetime,
+) -> dict[str, list[dict]]:
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for record in failures:
+        if (
+            400 <= record["status"] < 500
+            and _in_window(record, current_start, generated_at)
+        ):
+            grouped[_api_identity(record["method"], record["endpoint"])].append(record)
+    return {
+        api_id: records
+        for api_id, records in grouped.items()
+        if len(records) >= BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURES
+    }
+
+
+def _classify_client_error_request(
+    entries: list[dict],
+    endpoint: str,
+) -> str:
+    errors = [
+        entry for entry in entries
+        if entry.get("level") == "ERROR" or entry.get("exception")
+    ]
+    if not errors:
+        return "UNKNOWN"
+
+    integration = service._integration_for(errors)
+    upstream = service._upstream_for(errors)
+    outcomes = []
+    for entry in errors:
+        category, _ = service._category(
+            [entry], endpoint, integration, upstream
+        )
+        if category == "AUTHENTICATION" or EXPECTED_CLIENT_VALIDATION.search(
+            f'{entry.get("exception") or ""} {entry.get("message") or ""}'
+        ):
+            outcomes.append("EXPECTED")
+        elif (
+            entry.get("exception")
+            or integration
+            or upstream
+            or category in {"VENDOR", "NETWORK", "DATABASE"}
+        ):
+            outcomes.append("ABNORMAL")
+        else:
+            outcomes.append("UNKNOWN")
+    if "ABNORMAL" in outcomes:
+        return "ABNORMAL"
+    if "UNKNOWN" in outcomes:
+        return "UNKNOWN"
+    return "EXPECTED"
+
+
+async def _load_client_error_evidence(
+    environment: str,
+    candidates: dict[str, list[dict]],
+    start: datetime,
+    end: datetime,
+    remaining_entry_limit: int,
+) -> tuple[dict[str, dict], list[dict], list[str], bool]:
+    if not candidates:
+        return {}, [], [], True
+
+    ids_by_api = {
+        api_id: {
+            record["requestId"]
+            for record in records
+            if record.get("requestId")
+        }
+        for api_id, records in candidates.items()
+    }
+    missing_ids_by_api = {
+        api_id
+        for api_id, records in candidates.items()
+        if any(not record.get("requestId") for record in records)
+    }
+    requested_ids = sorted({
+        request_id
+        for request_ids in ids_by_api.values()
+        for request_id in request_ids
+    })
+    warnings = []
+    was_truncated = False
+    if len(requested_ids) > MAX_CONDITION_REQUEST_IDS:
+        requested_ids = requested_ids[:MAX_CONDITION_REQUEST_IDS]
+        was_truncated = True
+        warnings.append(
+            f"Client-error classification was capped at {MAX_CONDITION_REQUEST_IDS} request IDs."
+        )
+    if missing_ids_by_api:
+        warnings.append(
+            "Some high-volume 4xx requests have no request ID for error classification."
+        )
+
+    entries: list[dict] = []
+    if not requested_ids:
+        warnings.append("No request IDs were available for high-volume 4xx classification.")
+    elif remaining_entry_limit <= 0:
+        was_truncated = True
+        warnings.append(
+            "No remaining evidence budget was available for high-volume 4xx classification."
+        )
+    else:
+        batches = _batches(requested_ids, REQUEST_ID_BATCH_SIZE)
+        query_count = min(
+            len(batches),
+            MAX_REQUEST_ID_BATCHES,
+            remaining_entry_limit,
+        )
+        if query_count < len(batches):
+            was_truncated = True
+            warnings.append("Client-error classification query batches were capped.")
+        batches = batches[:query_count]
+        remaining = remaining_entry_limit
+        selector = selector_for_blast_radius_environment(environment)
+        for index, batch in enumerate(batches):
+            batches_left = len(batches) - index
+            per_batch_limit = max(1, remaining // batches_left)
+            additions = await _query_window(
+                _request_context_query(selector, batch),
+                start,
+                end,
+                per_batch_limit,
+            )
+            truncated, query_limit_reached = _merge_entries(
+                entries, additions, remaining_entry_limit, per_batch_limit
+            )
+            remaining = max(0, remaining_entry_limit - len(entries))
+            if truncated or query_limit_reached:
+                was_truncated = True
+                warnings.append(
+                    "Client-error classification context reached the Loki result limit."
+                )
+            if remaining == 0 and index + 1 < len(batches):
+                was_truncated = True
+                warnings.append(
+                    "Remaining client-error classification batches could not fit the evidence budget."
+                )
+                break
+
+    entries_by_request_id: dict[str, list[dict]] = defaultdict(list)
+    for entry in entries:
+        request_id = entry.get("request_id")
+        if request_id:
+            entries_by_request_id[request_id].append(entry)
+    returned_ids = set(entries_by_request_id)
+    missing_returned_ids = set(requested_ids) - returned_ids
+    if missing_returned_ids:
+        warnings.append(
+            f"Client-error context was unavailable for {len(missing_returned_ids)} failed request IDs."
+        )
+
+    evidence = {}
+    for api_id, records in candidates.items():
+        abnormal_ids = set()
+        expected_ids = set()
+        unknown_ids = set()
+        for record in records:
+            request_id = record.get("requestId")
+            if not request_id or request_id not in entries_by_request_id:
+                unknown_ids.add(request_id or "")
+                continue
+            outcome = _classify_client_error_request(
+                entries_by_request_id[request_id],
+                record["endpoint"],
+            )
+            if outcome == "ABNORMAL":
+                abnormal_ids.add(request_id)
+            elif outcome == "EXPECTED":
+                expected_ids.add(request_id)
+            else:
+                unknown_ids.add(request_id)
+        coverage_complete = (
+            api_id not in missing_ids_by_api
+            and not was_truncated
+            and not (ids_by_api[api_id] & missing_returned_ids)
+        )
+        evidence[api_id] = {
+            "coverageComplete": coverage_complete,
+            "complete": coverage_complete and not unknown_ids,
+            "abnormalRequestIds": abnormal_ids,
+            "expectedRequestIds": expected_ids,
+            "unknownRequestIds": unknown_ids,
+        }
+
+    context_complete = (
+        not was_truncated
+        and not missing_ids_by_api
+        and not missing_returned_ids
+    )
+    return evidence, entries, list(dict.fromkeys(warnings)), context_complete
+
+
 async def _load_watchlist(environment: str, window: str) -> dict:
     generated_at = datetime.now(timezone.utc)
     duration = timedelta(seconds=WINDOW_SECONDS[window])
@@ -195,6 +425,10 @@ async def _load_watchlist(environment: str, window: str) -> dict:
     selector = selector_for_blast_radius_environment(environment)
     query_limit = BLAST_RADIUS_QUERY_LIMIT
     warnings = []
+    condition_warnings = []
+    request_context_entries = []
+    request_context_complete = False
+    condition_evidence = {}
 
     try:
         failure_entries, current_probe, previous_probe = await asyncio.gather(
@@ -240,6 +474,40 @@ async def _load_watchlist(environment: str, window: str) -> dict:
         elif endpoints:
             warnings.append("Successful-request evidence could not be queried within the evidence limit.")
 
+        candidates = _client_error_candidates(
+            failure_records, current_start, generated_at
+        )
+        if candidates:
+            try:
+                (
+                    condition_evidence,
+                    request_context_entries,
+                    condition_warnings,
+                    request_context_complete,
+                ) = await _load_client_error_evidence(
+                    environment,
+                    candidates,
+                    previous_start,
+                    generated_at,
+                    query_limit - used_entries,
+                )
+            except HTTPException as exc:
+                condition_warnings.append(
+                    f"High-volume 4xx error classification evidence is unavailable: {exc.detail}"
+                )
+                condition_evidence = {
+                    api_id: {
+                        "complete": False,
+                        "abnormalRequestIds": set(),
+                        "expectedRequestIds": set(),
+                        "unknownRequestIds": {
+                            record.get("requestId") or ""
+                            for record in records
+                        },
+                    }
+                    for api_id, records in candidates.items()
+                }
+
         if not failure_entries and not current_probe and not previous_probe:
             data_status = "NO_DATA"
         elif warnings:
@@ -265,9 +533,12 @@ async def _load_watchlist(environment: str, window: str) -> dict:
         "window": window,
         "generatedAt": generated_at,
         "dataStatus": data_status,
-        "warnings": warnings,
+        "warnings": list(dict.fromkeys(warnings + condition_warnings)),
         "failures": failure_records,
         "successes": success_records,
+        "conditionEvidence": condition_evidence,
+        "requestContextEntries": request_context_entries,
+        "requestContextComplete": request_context_complete,
         "currentStart": current_start,
         "previousStart": previous_start,
         "comparisonSeconds": int(duration.total_seconds()),
@@ -332,8 +603,10 @@ def _build_api_groups(
             r for r in successes.get(key, [])
             if _in_window(r, current_start, generated_at)
         ]
-        all_observed = current + previous
-        users_complete = all(record["userId"] is not None for record in current)
+        users_complete = (
+            analysis["dataStatus"] == "AVAILABLE"
+            and all(record["userId"] is not None for record in current)
+        )
         user_ids = {record["userId"] for record in current if record["userId"]}
         affected_users = len(user_ids) if users_complete else None
         trend = _failure_trend(
@@ -367,19 +640,23 @@ def _build_api_groups(
             if total_requests else None
         )
         status_distribution = Counter(str(record["status"]) for record in current)
-        timestamps = sorted(_parse_timestamp(r["timestamp"]) for r in all_observed)
+        timestamps = sorted(_parse_timestamp(r["timestamp"]) for r in current)
         first_seen = timestamps[0].isoformat() if timestamps else None
         last_seen = timestamps[-1].isoformat() if timestamps else None
         observed_duration = (
             int((timestamps[-1] - timestamps[0]).total_seconds())
             if len(timestamps) > 1 else 0
         )
+        api_id = _api_identity(api_method, endpoint)
+        api_condition_evidence = analysis.get("conditionEvidence", {}).get(api_id, {})
         groups.append({
-            "apiId": _api_identity(api_method, endpoint),
+            "apiId": api_id,
             "method": api_method,
             "endpoint": endpoint,
             "condition": _condition(
                 current, previous, successes_current, affected_users,
+                len(user_ids), total_requests, api_id,
+                analysis.get("conditionEvidence", {}),
                 analysis["dataStatus"],
             ),
             "trend": trend["direction"],
@@ -388,9 +665,22 @@ def _build_api_groups(
             "failureRate": failure_rate,
             "failureRateAvailable": failure_rate is not None,
             "affectedUsers": affected_users,
+            "observedAffectedUsers": len(user_ids),
+            "affectedUsersComplete": users_complete,
+            "conditionEvidenceComplete": (
+                analysis["dataStatus"] == "AVAILABLE"
+                and (
+                    len([
+                        record for record in current
+                        if 400 <= record["status"] < 500
+                    ]) < BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURES
+                    or bool(api_condition_evidence.get("complete"))
+                )
+            ),
             "uniqueRequestIds": (
                 len({r["requestId"] for r in current})
-                if all(r["requestId"] for r in current) else None
+                if analysis["dataStatus"] == "AVAILABLE"
+                and all(r["requestId"] for r in current) else None
             ),
             "statusDistribution": dict(sorted(status_distribution.items())),
             "firstSeen": first_seen,
@@ -444,6 +734,8 @@ async def api_failure_watchlist(
             "totalApis": None,
             "failedRequests": None,
             "affectedUsers": None,
+            "observedAffectedUsers": None,
+            "affectedUsersComplete": False,
             "criticalApis": None,
             "degradedApis": None,
             "improvingApis": None,
@@ -484,13 +776,18 @@ async def api_failure_watchlist(
         )
     ]
     summary_users_complete = all(record["userId"] is not None for record in selected_records)
+    summary_user_ids = {
+        record["userId"] for record in selected_records if record["userId"]
+    }
     summary = {
         "totalApis": len(groups) if exact else None,
         "failedRequests": sum(group["failedRequests"] for group in groups) if exact else None,
         "affectedUsers": (
-            len({record["userId"] for record in selected_records})
+            len(summary_user_ids)
             if exact and summary_users_complete else None
         ),
+        "observedAffectedUsers": len(summary_user_ids),
+        "affectedUsersComplete": exact and summary_users_complete,
         "criticalApis": sum(group["condition"] == "CRITICAL" for group in groups) if exact else None,
         "degradedApis": sum(group["condition"] == "DEGRADED" for group in groups) if exact else None,
         "improvingApis": sum(group["trend"] == "IMPROVING" for group in groups) if exact else None,

@@ -170,6 +170,67 @@ class BlastRadiusTests(unittest.TestCase):
             service._request_records(changed_status)[0]["fingerprint"],
         )
 
+    def test_fingerprints_redact_runtime_ids_but_preserve_meaningful_reasons(self):
+        first_message = (
+            "user alice.smith got a com.example.IncompleteLoanSubmissionException: "
+            "missing employer details applicationId=APP-1042"
+        )
+        second_message = (
+            "user bob.jones got a com.example.IncompleteLoanSubmissionException: "
+            "missing employer details applicationId=APP-9981"
+        )
+        first = failed_request(
+            "2026-12-27T16:00:00Z", "request-one", "alice", first_message
+        )
+        second = failed_request(
+            "2026-12-27T16:01:00Z", "request-two", "bob", second_message,
+            "/api/another-route",
+        )
+        first_record = service._request_records(first)[0]
+        second_record = service._request_records(second)[0]
+        self.assertEqual(first_record["fingerprint"], second_record["fingerprint"])
+        self.assertNotIn("alice.smith", first_record["message"])
+        self.assertNotIn("APP-1042", first_record["message"])
+        self.assertIn("missing employer details", first_record["message"])
+
+        different_reason = failed_request(
+            "2026-12-27T16:02:00Z", "request-three", "carol",
+            "user carol got a com.example.IncompleteLoanSubmissionException: "
+            "missing identity document applicationId=APP-5555",
+        )
+        self.assertNotEqual(
+            first_record["fingerprint"],
+            service._request_records(different_reason)[0]["fingerprint"],
+        )
+
+    def test_fingerprint_normalizes_ids_uuids_timestamps_and_user_paths(self):
+        first_message = (
+            "com.example.SubmissionException: leadId=LEAD-1024 "
+            "relatedPartyId=PARTY-1024 requestId=req-101 correlationId=corr-101 "
+            "at 2026-12-27T16:00:00Z uuid=550e8400-e29b-41d4-a716-446655440000"
+        )
+        second_message = (
+            "com.example.SubmissionException: leadId=LEAD-9988 "
+            "relatedPartyId=PARTY-9988 requestId=req-202 correlationId=corr-202 "
+            "at 2026-12-28T17:01:00Z uuid=9f8c7d6e-5a4b-3c2d-1e0f-aabbccddeeff"
+        )
+        first = failed_request(
+            "2026-12-27T16:00:00Z", "request-one", "alice",
+            first_message, "/api/related-party/PARTY-1024",
+        )
+        second = failed_request(
+            "2026-12-28T17:01:00Z", "request-two", "bob",
+            second_message, "/api/related-party/PARTY-9988",
+        )
+        first_record = service._request_records(first)[0]
+        second_record = service._request_records(second)[0]
+        self.assertEqual(first_record["endpoint"], "/api/related-party/:id")
+        self.assertEqual(first_record["fingerprint"], second_record["fingerprint"])
+        self.assertNotIn("LEAD-1024", first_record["message"])
+        self.assertNotIn("PARTY-1024", first_record["message"])
+        self.assertNotIn("req-101", first_record["message"])
+        self.assertNotIn("corr-101", first_record["message"])
+
     def test_duplicate_request_lines_count_once_and_unrelated_errors_separate(self):
         timestamp = "2026-12-27T16:00:00Z"
         entries = failed_request(

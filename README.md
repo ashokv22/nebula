@@ -207,5 +207,17 @@ calibrated production SLOs. `BLAST_RADIUS_QUERY_LIMIT` defaults to 5000 and is
 clamped to that maximum; `BLAST_RADIUS_CACHE_TTL_SECONDS` defaults to 60.
 Identical concurrent analyses share one cached analysis.
 
+API failure conditions retain the 5xx and absolute critical thresholds. 4xx
+volume or percentage alone does not degrade an API: when at least five current
+4xx requests occur, correlated error context is classified as expected
+authentication/input validation or abnormal application/integration evidence.
+Degradation for abnormal 4xx evidence requires at least five unique abnormal
+requests, at least 20 reliably covered requests, and a 20% abnormal failure
+rate. The defaults are configurable with
+`BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURES`,
+`BLAST_RADIUS_API_ABNORMAL_4XX_MIN_SAMPLE_REQUESTS`, and
+`BLAST_RADIUS_API_ABNORMAL_4XX_MIN_FAILURE_RATE`. Incomplete or unrecognized
+context produces `UNKNOWN`; `conditionEvidenceComplete` exposes coverage.
+
 Complete fixture-based response examples are available in
 [blast-radius-api-examples.md](./docs/blast-radius-api-examples.md).

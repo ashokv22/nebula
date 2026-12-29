@@ -47,6 +47,17 @@ DYNAMIC_PATH_SEGMENT = re.compile(
 SENSITIVE_PATH_SEGMENT = re.compile(
     r"(?i)^(?:[^/@\s]+@[^/@\s]+|[A-Z]{5}\d{4}[A-Z])$"
 )
+RESOURCE_PATH_SEGMENTS = {
+    "account", "accounts", "app", "application", "applications", "customer",
+    "customers", "lead", "leads", "loan", "loans", "party", "parties",
+    "relatedparty", "related-party", "related_party", "submission",
+    "submissions", "user", "users",
+}
+STATIC_RESOURCE_SEGMENTS = {
+    "active", "all", "count", "current", "initiate", "lookup", "me",
+    "search", "self", "stats", "status", "submit", "summary", "validate",
+    "verify",
+}
 PATH_FIELD_PATTERN = re.compile(r"(?i)\b(uri|path|url)=([^|\s]+)")
 TIMESTAMP_PATTERN = re.compile(
     r"\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?\b"
@@ -54,6 +65,38 @@ TIMESTAMP_PATTERN = re.compile(
 REQUEST_ID_PATTERN = re.compile(r"(?i)\b(?:request|correlation)[_-]?id\s*[:=]\s*[\w-]+")
 IDENTIFIER_FIELD_PATTERN = re.compile(
     r"(?i)\b(?:application|app|lead|customer|user)[_-]?id\s*[:=]\s*[\w-]+"
+)
+DYNAMIC_IDENTIFIER_FIELD_PATTERN = re.compile(
+    r"(?i)(?P<key>\b(?:user(?:name|[ _-]?id)?|lead(?:[ _-]?id)?|"
+    r"application(?:[ _-]?id)?|app[ _-]?id|applicant[ _-]?id|"
+    r"related[ _-]?party(?:[ _-]?id)?|party[ _-]?id|customer[ _-]?id|"
+    r"request[ _-]?id|correlation[ _-]?id|trace[ _-]?id|span[ _-]?id|"
+    r"loan[ _-]?id|submission[ _-]?id|account[ _-]?id|tenant[ _-]?id|"
+    r"transaction[ _-]?id|external[ _-]?id|beneficiary[ _-]?id|"
+    r"borrower[ _-]?id|case[ _-]?id|workflow[ _-]?id|process[ _-]?id|"
+    r"session[ _-]?id|event[ _-]?id)\s*[:=]\s*)"
+    r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&}|)\]]+)"
+)
+USER_PHRASE_PATTERN = re.compile(
+    r"(?i)(\b(?:user|username)\s+)(?:['\"])?"
+    r"[A-Za-z0-9][A-Za-z0-9._@+-]{1,}(?:['\"])?"
+    r"(?=\s+(?:got|has|had|was|is|received|created|submitted|initiated|"
+    r"failed|not|could|cannot|caused|triggered|raised|threw)\b)"
+)
+LABELED_IDENTIFIER_PHRASE_PATTERN = re.compile(
+    r"(?i)(\b(?:lead|application|related[ _-]?party|party|customer|user|"
+    r"loan|submission|request|correlation|trace)\s+(?:id\s+)?)"
+    r"[A-Za-z0-9][A-Za-z0-9._@+-]{2,}"
+    r"(?=\s+(?:got|has|had|was|is|received|created|submitted|initiated|"
+    r"failed|not|could|cannot|caused|triggered|raised|threw)\b)"
+)
+USER_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)(\b(?:user|username)\s+(?:is|was|=|:)\s*)"
+    r"(?:['\"])?[A-Za-z0-9][A-Za-z0-9._@+-]{1,}(?:['\"])?"
+)
+EMBEDDED_URL_PATTERN = re.compile(r"https?://[^\s\"']+", re.IGNORECASE)
+ROOT_CAUSE_PATTERN = re.compile(
+    r"(?im)^\s*Caused by:\s*(?P<exception>[\w.$]+(?:Exception|Error))"
 )
 UPSTREAM_PATTERN = re.compile(
     r"(?i)\b(?:upstream|vendor|integration)\s*[:=]\s*([a-z0-9][a-z0-9._-]{1,80})"
@@ -72,25 +115,75 @@ def normalize_endpoint(uri: str | None) -> str | None:
         return None
     path = urlsplit(uri).path or uri.split("?", 1)[0]
     segments = path.split("/")
-    return "/".join(
-        ":id" if (
+    normalized = []
+    for index, segment in enumerate(segments):
+        previous = segments[index - 1].casefold() if index else ""
+        is_identifier = (
             DYNAMIC_PATH_SEGMENT.fullmatch(segment)
             or SENSITIVE_PATH_SEGMENT.fullmatch(segment)
-        ) else segment
-        for segment in segments
+            or (
+                previous in RESOURCE_PATH_SEGMENTS
+                and segment.casefold() not in STATIC_RESOURCE_SEGMENTS
+            )
+        )
+        normalized.append(":id" if is_identifier else segment)
+    return "/".join(normalized)
+
+
+def _normalized_embedded_url(match: re.Match) -> str:
+    value = match.group(0)
+    trailing = value[len(value.rstrip(".,;:!?)]")):]
+    value = value[:-len(trailing)] if trailing else value
+    parsed = urlsplit(value)
+    authority = parsed.netloc.rsplit("@", 1)[-1]
+    path = normalize_endpoint(parsed.path) or "/"
+    normalized = f"{parsed.scheme}://{authority}{path}" if authority else path
+    return normalized + trailing
+
+
+def _exception_types(message: str, exception: str | None = None) -> list[str]:
+    result = []
+    if exception:
+        result.append(exception)
+    result.extend(
+        match.group("exception")
+        for match in ROOT_CAUSE_PATTERN.finditer(message)
     )
+    return list(dict.fromkeys(result))
+
+
+def _redact_runtime_identifiers(message: str) -> str:
+    message = redact_analysis_text(message)
+    message = DYNAMIC_IDENTIFIER_FIELD_PATTERN.sub(
+        lambda match: match.group("key") + "<id>", message
+    )
+    message = USER_PHRASE_PATTERN.sub(r"\1<user>", message)
+    message = USER_ASSIGNMENT_PATTERN.sub(r"\1<user>", message)
+    message = LABELED_IDENTIFIER_PHRASE_PATTERN.sub(r"\1<id>", message)
+    return message
 
 
 def _normalized_error_text(message: str, request_id: str | None) -> str:
-    message = message.partition("\n")[0][:500]
-    message = redact_analysis_text(message)
+    lines = message.splitlines()
+    selected_lines = lines[:1] + [
+        line for line in lines[1:] if ROOT_CAUSE_PATTERN.match(line)
+    ]
+    message = " ".join(selected_lines)[:1000]
+    message = UUID_PATTERN.sub("<uuid>", message)
+    message = TIMESTAMP_PATTERN.sub("<timestamp>", message)
+    message = _redact_runtime_identifiers(message)
     if request_id:
-        message = re.sub(re.escape(request_id), "<request>", message, flags=re.IGNORECASE)
+        message = re.sub(
+            rf"(?<![A-Za-z0-9]){re.escape(request_id)}(?![A-Za-z0-9])",
+            "<request>",
+            message,
+            flags=re.IGNORECASE,
+        )
     message = UUID_PATTERN.sub("<uuid>", message)
     message = TIMESTAMP_PATTERN.sub("<timestamp>", message)
     message = REQUEST_ID_PATTERN.sub("requestId=<request>", message)
     message = IDENTIFIER_FIELD_PATTERN.sub("identifier=<id>", message)
-    message = re.sub(r"(?<!\w)\d{5,}(?!\w)", "<number>", message)
+    message = EMBEDDED_URL_PATTERN.sub(_normalized_embedded_url, message)
     message = re.sub(r"\s+", " ", message).strip().casefold()
     return message
 
@@ -112,7 +205,7 @@ def _safe_user_id(user: str | None) -> str | None:
 
 
 def _safe_message(message: str) -> str:
-    safe = URL_PATTERN.sub("[URL]", redact_analysis_text(message))
+    safe = URL_PATTERN.sub("[URL]", _redact_runtime_identifiers(message))
     safe = IDENTIFIER_FIELD_PATTERN.sub("identifier=[REDACTED]", safe)
     safe = PATH_FIELD_PATTERN.sub(
         lambda match: f"{match.group(1)}={normalize_endpoint(match.group(2)) or '[REDACTED]'}",
@@ -277,8 +370,7 @@ async def _query_window(query: str, start: datetime, end: datetime, limit: int) 
 
 def _fingerprint(entries: list[dict], exception: str | None,
                  category: str, integration: str | None, upstream: str | None,
-                 request_id: str | None, endpoint: str | None,
-                 service_name: str | None) -> str:
+                 request_id: str | None, endpoint: str | None) -> str:
     message = next(
         (
             entry.get("message") or ""
@@ -297,15 +389,15 @@ def _fingerprint(entries: list[dict], exception: str | None,
         "", "error", "failed", "request failed", "internal server error",
         "an error occurred", "unknown error",
     }
+    exception_types = _exception_types(message, exception)
     material = {
-        "exception": exception.rsplit(".", 1)[-1] if exception else None,
+        "exceptionTypes": exception_types,
         "category": category,
-        "service": service_name.casefold() if service_name else None,
         "integration": integration.casefold() if integration else None,
         "upstream": upstream.casefold() if upstream else None,
         "message": without_status,
         "endpointFallback": (
-            endpoint if not exception and without_status in generic_messages else None
+            endpoint if not exception_types and without_status in generic_messages else None
         ),
     }
     return "FP-" + hashlib.sha256(
@@ -426,7 +518,7 @@ def _request_records(entries: list[dict]) -> list[dict]:
             "fingerprint": (
                 _fingerprint(
                     candidate_entries, exception, category,
-                    integration, upstream, request_id, endpoint, service_name,
+                    integration, upstream, request_id, endpoint,
                 )
                 if failed else None
             ),

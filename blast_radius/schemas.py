@@ -223,6 +223,9 @@ class ApiFailureGroup(BaseModel):
     failureRate: float | None
     failureRateAvailable: bool
     affectedUsers: int | None
+    observedAffectedUsers: int = 0
+    affectedUsersComplete: bool = False
+    conditionEvidenceComplete: bool = False
     uniqueRequestIds: int | None
     statusDistribution: dict[str, int]
     firstSeen: str | None
@@ -236,6 +239,8 @@ class ApiFailureSummary(BaseModel):
     totalApis: int | None
     failedRequests: int | None
     affectedUsers: int | None
+    observedAffectedUsers: int | None = None
+    affectedUsersComplete: bool = False
     criticalApis: int | None
     degradedApis: int | None
     improvingApis: int | None
@@ -275,6 +280,9 @@ class ApiErrorFingerprint(BaseModel):
     occurrenceCount: int
     failedRequests: int
     affectedUsers: int | None
+    observedAffectedUsers: int = 0
+    affectedUsersComplete: bool = False
+    evidenceComplete: bool = False
     firstObserved: str
     lastObserved: str
     upstreamDependencies: list[str]
@@ -343,6 +351,8 @@ class ApiImpactEstimate(BaseModel):
     affectedApis: int | None
     uniqueFailedRequests: int | None
     uniqueAffectedUsers: int | None
+    observedAffectedUsers: int | None = None
+    affectedUsersComplete: bool = False
 
 
 class ApiBlastRadiusImpact(BaseModel):
@@ -351,6 +361,8 @@ class ApiBlastRadiusImpact(BaseModel):
     suspectedRelatedApiCount: int | None
     uniqueFailedRequests: int | None
     uniqueAffectedUsers: int | None
+    observedAffectedUsers: int | None = None
+    affectedUsersComplete: bool = False
     distinctErrorFingerprints: int | None
     identifiedUpstreamDependencies: list[str]
     confirmedImpact: ApiImpactEstimate

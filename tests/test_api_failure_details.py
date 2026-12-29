@@ -204,16 +204,40 @@ class ApiFailureDetailTests(unittest.TestCase):
         self.assertEqual(detail["impact"]["uniqueFailedRequests"], 4)
         self.assertEqual(detail["impact"]["uniqueAffectedUsers"], 2)
         self.assertEqual(detail["impact"]["distinctErrorFingerprints"], 2)
+        self.assertEqual(detail["impact"]["directlyAffectedApiCount"], 1)
+        self.assertEqual(detail["impact"]["confirmedImpact"]["affectedApis"], 3)
+        self.assertEqual(detail["impact"]["observedAffectedUsers"], 2)
+        self.assertTrue(detail["impact"]["affectedUsersComplete"])
         self.assertEqual(detail["timeline"]["bucketIntervalSeconds"], 60)
         self.assertTrue(detail["timeline"]["isComplete"])
         self.assertEqual(detail["timeline"]["buckets"][0]["failedRequests"], 0)
         self.assertEqual(detail["timeline"]["buckets"][0]["successfulRequests"], 0)
         self.assertFalse(detail["timeline"]["buckets"][0]["isObserved"])
+        self.assertEqual(
+            sum(bucket["failedRequests"] for bucket in detail["timeline"]["buckets"]),
+            detail["api"]["failedRequests"],
+        )
+        self.assertEqual(
+            sum(bucket["successfulRequests"] for bucket in detail["timeline"]["buckets"]),
+            detail["api"]["totalRequests"] - detail["api"]["failedRequests"],
+        )
         node_ids = {node["id"] for node in detail["graph"]["nodes"]}
         self.assertIn(detail["graph"]["rootNodeId"], node_ids)
         self.assertTrue(all(
             edge["source"] in node_ids and edge["target"] in node_ids
             for edge in detail["graph"]["edges"]
+        ))
+        fingerprint_nodes = [
+            node for node in detail["graph"]["nodes"]
+            if node["type"] == "ERROR_SIGNATURE"
+        ]
+        self.assertEqual(
+            len(fingerprint_nodes),
+            len({node["id"] for node in fingerprint_nodes}),
+        )
+        self.assertTrue(all(
+            node["label"] != node["metadata"]["normalizedMessage"]
+            for node in fingerprint_nodes
         ))
         self.assertNotIn("/api/items", str(detail["relatedApis"]))
 
@@ -247,6 +271,58 @@ class ApiFailureDetailTests(unittest.TestCase):
             )
         self.assertEqual(detail["relatedApis"], [])
         self.assertEqual(detail["impact"]["confirmedRelatedApiCount"], 0)
+        self.assertEqual(detail["impact"]["confirmedImpact"]["affectedApis"], 1)
+
+    def test_missing_user_identity_preserves_observed_lower_bound(self):
+        analysis, context, api_id = detail_fixture()
+        missing_record = next(
+            record for record in analysis["failures"]
+            if record["requestId"] == "root-2"
+        )
+        missing_record["userId"] = None
+        patches = self._patch_bundle_sources(analysis, context)
+        with patches[0], patches[1]:
+            detail = asyncio.run(
+                blast_radius_api_failure_detail(api_id, "dev", "15m")
+            )
+        self.assertIsNone(detail["api"]["affectedUsers"])
+        self.assertEqual(detail["api"]["observedAffectedUsers"], 1)
+        self.assertFalse(detail["api"]["affectedUsersComplete"])
+        self.assertIsNone(detail["impact"]["uniqueAffectedUsers"])
+        self.assertEqual(detail["impact"]["observedAffectedUsers"], 2)
+        self.assertFalse(detail["impact"]["affectedUsersComplete"])
+
+    def test_fingerprint_and_graph_responses_redact_runtime_identifiers(self):
+        analysis, context, api_id = detail_fixture()
+        replaced = False
+        for index, entry in enumerate(context["entries"]):
+            if entry.get("request_id") == "root-1" and entry.get("level") == "ERROR":
+                context["entries"][index] = make_entry(
+                    entry["timestamp"], "root-1", "alice", "ERROR",
+                    "com.example.IncompleteLoanSubmissionException: user alice.smith "
+                    "got a submission failure applicationId=APP-1042",
+                    "example.Service",
+                )
+                replaced = True
+                break
+        self.assertTrue(replaced)
+        patches = self._patch_bundle_sources(analysis, context)
+        with patches[0], patches[1]:
+            detail = asyncio.run(
+                blast_radius_api_failure_detail(api_id, "dev", "15m")
+            )
+        serialized = str(detail)
+        self.assertNotIn("alice.smith", serialized)
+        self.assertNotIn("APP-1042", serialized)
+        fingerprint_nodes = [
+            node for node in detail["graph"]["nodes"]
+            if node["type"] == "ERROR_SIGNATURE"
+        ]
+        self.assertTrue(fingerprint_nodes)
+        self.assertTrue(all(
+            node["label"] not in node["metadata"].get("normalizedMessage", "")
+            for node in fingerprint_nodes
+        ))
 
     def test_partial_detail_and_missing_api_statuses(self):
         analysis, context, api_id = detail_fixture(data_status="PARTIAL")
@@ -342,6 +418,8 @@ class ApiFailureDetailTests(unittest.TestCase):
         self.assertEqual(result["totalEntries"], 3)
         self.assertEqual(result["returnedEntries"], 1)
         self.assertEqual(result["entries"][0]["fingerprint"], fingerprint)
+        self.assertTrue(result["entries"][0]["requestId"].startswith("REQ-"))
+        self.assertNotEqual(result["entries"][0]["requestId"], "root-1")
         self.assertNotIn("leak-me", str(result))
         self.assertNotIn("alice", str(result))
 
@@ -358,6 +436,13 @@ class ApiFailureDetailTests(unittest.TestCase):
         self.assertEqual(len(result["users"]), 1)
         user = result["users"][0]
         self.assertTrue(user["userId"].startswith("user-"))
+        self.assertTrue(all(
+            request_id.startswith("REQ-") for request_id in user["requestIds"]
+        ))
+        self.assertFalse(any(
+            request_id in {"root-1", "root-2", "related-1", "related-2"}
+            for request_id in user["requestIds"]
+        ))
         self.assertNotIn("alice", str(result))
         self.assertEqual(user["failedRequests"], 1)
         self.assertTrue(user["requestIds"])
@@ -400,6 +485,34 @@ class ApiFailureDetailTests(unittest.TestCase):
             asyncio.run(api_detail._cached_correlation_context(analysis))
             asyncio.run(api_detail._cached_correlation_context(analysis))
         self.assertEqual(query.await_count, 1)
+
+    def test_correlation_context_reuses_watchlist_error_evidence(self):
+        analysis, context, _ = detail_fixture()
+        analysis["failures"] = analysis["failures"][:2]
+        analysis["requestContextEntries"] = [
+            entry for entry in context["entries"]
+            if entry.get("request_id") == "root-1"
+        ]
+        remaining_entries = [
+            entry for entry in context["entries"]
+            if entry.get("request_id") == "root-2"
+        ]
+        queries = []
+
+        async def query(query_text, _start, _end, _limit):
+            queries.append(query_text)
+            return remaining_entries
+
+        with patch("blast_radius.service._query_window", new=AsyncMock(side_effect=query)):
+            loaded = asyncio.run(api_detail._load_correlation_context(analysis))
+        self.assertEqual(loaded["dataStatus"], "AVAILABLE")
+        self.assertEqual(len(queries), 1)
+        self.assertNotIn("root-1", queries[0])
+        self.assertIn(r"root\\-2", queries[0])
+        self.assertEqual(
+            {entry["request_id"] for entry in loaded["entries"]},
+            {"root-1", "root-2"},
+        )
 
     def test_context_limit_marks_detail_partial(self):
         analysis, context, _ = detail_fixture()

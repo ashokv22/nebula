@@ -144,6 +144,245 @@ class ApiFailureWatchlistTests(unittest.TestCase):
         self.assertEqual(result["apis"][0]["trend"], "UNKNOWN")
         self.assertIsNone(result["apis"][0]["trendData"]["changePercent"])
 
+    def test_4xx_condition_uses_request_context_and_expected_validation_evidence(self):
+        now = datetime.now(timezone.utc)
+        failures = [
+            end_entry(
+                (now - timedelta(minutes=5)).isoformat(),
+                f"validation-{index}", f"user-{index}", "POST",
+                "/api/esign/initiate", 400,
+            )
+            for index in range(5)
+        ]
+        successes = [
+            end_entry(
+                (now - timedelta(minutes=4)).isoformat(),
+                f"success-{index}", f"success-user-{index}", "POST",
+                "/api/esign/initiate", 200,
+            )
+            for index in range(15)
+        ]
+        error_entries = [
+            make_entry(
+                entry["timestamp"], entry["request_id"], entry["user"], "ERROR",
+                "com.example.MethodArgumentNotValidException: invalid signing fields",
+            )
+            for entry in failures
+        ]
+        coverage = make_entry(
+            now.isoformat(), "coverage-id", "test-user", "INFO", "coverage marker"
+        )
+
+        async def query(query_text, start, end, _limit):
+            if "REQ END" in query_text and "[45]" in query_text:
+                return failures
+            if '|= "REQ END"' in query_text:
+                return successes
+            if "REQ END" not in query_text and "|~" in query_text:
+                return [
+                    entry for entry in error_entries
+                    if start <= datetime.fromisoformat(entry["timestamp"]) <= end
+                ]
+            return [coverage]
+
+        with patch(
+            "blast_radius.api_failures._query_window",
+            side_effect=query,
+        ):
+            result = asyncio.run(
+                blast_radius_api_failures(
+                    "uat", "15m", None, None, None, "failures", 0, 50
+                )
+            )
+        self.assertEqual(result["dataStatus"], "AVAILABLE")
+        self.assertEqual(result["apis"][0]["condition"], "NORMAL")
+        self.assertTrue(result["apis"][0]["conditionEvidenceComplete"])
+        self.assertEqual(result["apis"][0]["totalRequests"], 20)
+        self.assertEqual(result["apis"][0]["failureRate"], 25.0)
+
+    def test_abnormal_4xx_fails_only_degrade_with_reliable_sample_and_rate(self):
+        now = datetime.now(timezone.utc)
+        failures = [
+            end_entry(
+                (now - timedelta(minutes=5)).isoformat(),
+                f"abnormal-{index}", f"user-{index}", "POST",
+                "/api/esign/initiate", 400,
+            )
+            for index in range(8)
+        ]
+        successes = [
+            end_entry(
+                (now - timedelta(minutes=4)).isoformat(),
+                f"success-{index}", f"success-user-{index}", "POST",
+                "/api/esign/initiate", 200,
+            )
+            for index in range(12)
+        ]
+        error_entries = [
+            make_entry(
+                entry["timestamp"], entry["request_id"], entry["user"], "ERROR",
+                "com.example.UnexpectedStateException: downstream state conflict",
+            )
+            for entry in failures
+        ]
+
+        async def query(query_text, start, end, _limit):
+            if "REQ END" in query_text and "[45]" in query_text:
+                return failures
+            if '|= "REQ END"' in query_text:
+                return successes
+            if "REQ END" not in query_text and "|~" in query_text:
+                return error_entries
+            return [make_entry(
+                now.isoformat(), "coverage-id", "test-user", "INFO", "coverage marker"
+            )]
+
+        with patch(
+            "blast_radius.api_failures._query_window",
+            side_effect=query,
+        ):
+            result = asyncio.run(
+                blast_radius_api_failures(
+                    "uat", "15m", None, None, None, "failures", 0, 50
+                )
+            )
+        self.assertEqual(result["apis"][0]["condition"], "DEGRADED")
+        self.assertTrue(result["apis"][0]["conditionEvidenceComplete"])
+        self.assertEqual(result["apis"][0]["failedRequests"], 8)
+
+    def test_unrecognized_4xx_error_context_remains_unknown(self):
+        now = datetime.now(timezone.utc)
+        failures = [
+            end_entry(
+                (now - timedelta(minutes=5)).isoformat(),
+                f"unknown-{index}", f"user-{index}", "POST",
+                "/api/esign/initiate", 400,
+            )
+            for index in range(5)
+        ]
+        successes = [
+            end_entry(
+                (now - timedelta(minutes=4)).isoformat(),
+                f"success-{index}", f"success-user-{index}", "POST",
+                "/api/esign/initiate", 200,
+            )
+            for index in range(15)
+        ]
+        error_entries = [
+            make_entry(
+                entry["timestamp"], entry["request_id"], entry["user"], "ERROR",
+                "request could not be completed",
+            )
+            for entry in failures
+        ]
+
+        async def query(query_text, _start, _end, _limit):
+            if "REQ END" in query_text and "[45]" in query_text:
+                return failures
+            if '|= "REQ END"' in query_text:
+                return successes
+            if "REQ END" not in query_text and "|~" in query_text:
+                return error_entries
+            return [make_entry(
+                now.isoformat(), "coverage-id", "test-user", "INFO", "coverage marker"
+            )]
+
+        with patch(
+            "blast_radius.api_failures._query_window",
+            side_effect=query,
+        ):
+            result = asyncio.run(
+                blast_radius_api_failures(
+                    "uat", "15m", None, None, None, "failures", 0, 50
+                )
+            )
+        self.assertEqual(result["apis"][0]["condition"], "UNKNOWN")
+        self.assertFalse(result["apis"][0]["conditionEvidenceComplete"])
+
+    def test_abnormal_4xx_below_minimum_reliable_sample_stays_unknown(self):
+        now = datetime.now(timezone.utc)
+        failures = [
+            end_entry(
+                (now - timedelta(minutes=5)).isoformat(),
+                f"small-sample-{index}", f"user-{index}", "POST",
+                "/api/esign/initiate", 400,
+            )
+            for index in range(5)
+        ]
+        successes = [
+            end_entry(
+                (now - timedelta(minutes=4)).isoformat(),
+                f"small-success-{index}", f"success-user-{index}", "POST",
+                "/api/esign/initiate", 200,
+            )
+            for index in range(5)
+        ]
+        error_entries = [
+            make_entry(
+                entry["timestamp"], entry["request_id"], entry["user"], "ERROR",
+                "com.example.UnexpectedStateException: downstream state conflict",
+            )
+            for entry in failures
+        ]
+
+        async def query(query_text, _start, _end, _limit):
+            if "REQ END" in query_text and "[45]" in query_text:
+                return failures
+            if '|= "REQ END"' in query_text:
+                return successes
+            if "REQ END" not in query_text and "|~" in query_text:
+                return error_entries
+            return [make_entry(
+                now.isoformat(), "coverage-id", "test-user", "INFO", "coverage marker"
+            )]
+
+        with patch(
+            "blast_radius.api_failures._query_window",
+            side_effect=query,
+        ):
+            result = asyncio.run(
+                blast_radius_api_failures(
+                    "uat", "15m", None, None, None, "failures", 0, 50
+                )
+            )
+        self.assertEqual(result["apis"][0]["totalRequests"], 10)
+        self.assertEqual(result["apis"][0]["condition"], "UNKNOWN")
+        self.assertTrue(result["apis"][0]["conditionEvidenceComplete"])
+
+    def test_missing_users_report_lower_bound_and_current_failure_span(self):
+        now = datetime.now(timezone.utc)
+        previous = end_entry(
+            (now - timedelta(minutes=20)).isoformat(),
+            "old-request", "old-user", "POST", "/api/submit", 500,
+        )
+        current = [
+            end_entry(
+                (now - timedelta(minutes=2)).isoformat(),
+                "current-known", "known-user", "POST", "/api/submit", 500,
+            ),
+            end_entry(
+                (now - timedelta(minutes=2)).isoformat(),
+                "current-unknown", None, "POST", "/api/submit", 500,
+            ),
+        ]
+        with patch(
+            "blast_radius.api_failures._query_window",
+            side_effect=self._query_fixture([previous, *current], []),
+        ):
+            result = asyncio.run(
+                blast_radius_api_failures(
+                    "dev", "15m", None, None, None, "failures", 0, 50
+                )
+            )
+        api = result["apis"][0]
+        self.assertIsNone(api["affectedUsers"])
+        self.assertEqual(api["observedAffectedUsers"], 1)
+        self.assertFalse(api["affectedUsersComplete"])
+        self.assertEqual(api["firstSeen"], api["lastSeen"])
+        self.assertEqual(api["observedDurationSeconds"], 0)
+        self.assertEqual(result["summary"]["observedAffectedUsers"], 1)
+        self.assertIsNone(result["summary"]["affectedUsers"])
+
     def test_comparison_trend_and_resolution_need_current_success_evidence(self):
         now = datetime.now(timezone.utc)
         previous = end_entry(
@@ -322,6 +561,10 @@ class ApiFailureWatchlistTests(unittest.TestCase):
         self.assertFalse(result["pagination"]["isExact"])
         self.assertIsNone(result["pagination"]["total"])
         self.assertIsNone(result["summary"]["failedRequests"])
+        self.assertIsNone(result["apis"][0]["affectedUsers"])
+        self.assertEqual(result["apis"][0]["observedAffectedUsers"], 1)
+        self.assertFalse(result["apis"][0]["affectedUsersComplete"])
+        self.assertIsNone(result["apis"][0]["uniqueRequestIds"])
         self.assertTrue(result["warnings"])
 
     def test_no_data_and_loki_unavailable_are_explicit(self):
